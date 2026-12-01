@@ -1009,7 +1009,10 @@ def _filter_contradictions_smart(
                 result = nli_classifier(
                     {"text": sentences[i], "text_pair": sentences[j]},
                     truncation=True,
-                )[0]
+                )
+                # A text pair returns one dict; older versions return a list.
+                if isinstance(result, list):
+                    result = result[0]
                 if result['label'].lower() == 'contradiction' and result['score'] > threshold:
                     contradicts[i, j] = True
                     contradicts[j, i] = True
