@@ -88,7 +88,8 @@ POST /mediate   (Mediators module: pair coalitions + merge)
       * NLI model identifies semantic contradictions
       * When conflict detected: keep sentence closer to centroid
       * Find non-contradicting replacement closest to rejected sentence
-      * Guarantees minimum of 2 sentences in output (when possible)
+      * Tops up short candidates toward the configured minimum using source sentences
+      * NLI screens every candidate with at least two sentences; filtering can shorten it
     - The SAME merged list is returned for BOTH ids in the pair.
 
   Input JSON (two equivalent formats supported):
@@ -139,9 +140,10 @@ POST /mediate   (Mediators module: pair coalitions + merge)
     Guarantees:
       - Every input id appears exactly once as a key in results.
       - Empty input documents always map to null.
-      - If there is an odd number of non-empty docs, exactly one non-empty id maps to null.
-      - Merged results contain minimum 2 sentences (when source documents have >=2 total).
-      - No contradictory sentences within same merged result (when NLI available).
+      - Rejected pairings can leave additional non-empty documents unmatched.
+      - Short candidates are topped up toward the minimum from distinct source sentences.
+      - The result can remain shorter if too few distinct sentences are available or NLI removes conflicts.
+      - Available NLI screens selected sentence pairs; this is a model-based check, not a logical guarantee.
 
   Output JSON (error: HTTP 400/500):
     {"ok": false, "error": "<error_code>"}
@@ -978,19 +980,19 @@ def _filter_contradictions_smart(
       2. Select sentences greedily by distance to centroid
       3. When rejecting a sentence due to contradiction:
          - Find a replacement: closest non-contradicting sentence
-      4. Ensure minimum number of sentences
+      4. Try to reach the target length without adding a flagged conflict
     
     Args:
         sentences: Candidate sentences
         embs: Sentence embeddings (same order as sentences)
         nli_classifier: HuggingFace NLI pipeline
-        min_sentences: Minimum sentences to retain (default 2)
+        min_sentences: Target number of sentences to retain (default 2)
         threshold: Contradiction confidence threshold (default 0.75)
     
     Returns:
-        Filtered list maintaining diversity and consistency
+        Selected sentences after screening model-flagged contradictions
     """
-    if nli_classifier is None or len(sentences) <= min_sentences:
+    if nli_classifier is None or len(sentences) < 2:
         return sentences
     
     n = len(sentences)
@@ -1004,7 +1006,10 @@ def _filter_contradictions_smart(
     for i in range(n):
         for j in range(i + 1, n):
             try:
-                result = nli_classifier(f"{sentences[i]} [SEP] {sentences[j]}")[0]
+                result = nli_classifier(
+                    {"text": sentences[i], "text_pair": sentences[j]},
+                    truncation=True,
+                )[0]
                 if result['label'].lower() == 'contradiction' and result['score'] > threshold:
                     contradicts[i, j] = True
                     contradicts[j, i] = True
@@ -1119,11 +1124,16 @@ def _merge_two_docs_internal(
     embs = STATE.model.encode(sentences, normalize_embeddings=False)
     embs = np.asarray(embs, dtype=np.float32)
 
-    clusterer = hdbscan.HDBSCAN(
-        min_cluster_size=max(2, int(min_cluster_size)),
-        metric="euclidean",
-    )
-    labels = clusterer.fit_predict(embs)
+    cluster_size = max(2, int(min_cluster_size))
+    if len(sentences) <= cluster_size:
+        # Too few samples for this density setting: use the short-input fallback.
+        labels = np.full(len(sentences), -1, dtype=int)
+    else:
+        clusterer = hdbscan.HDBSCAN(
+            min_cluster_size=cluster_size,
+            metric="euclidean",
+        )
+        labels = clusterer.fit_predict(embs)
 
     merged, n_clusters, noise_kept = _pick_representatives(
         sentences=sentences,
@@ -1133,6 +1143,19 @@ def _merge_two_docs_internal(
     )
 
     merged = _dedupe_sentences_keep_order([str(x) for x in merged])
+
+    # Representative selection can return fewer sentences than the target.
+    # Fill only a short candidate, using unused source wording nearest the
+    # pooled centroid. NLI still decides which selected sentences can coexist.
+    if len(merged) < min_merged:
+        centroid = embs.mean(axis=0)
+        order = np.argsort(np.linalg.norm(embs - centroid, axis=1), kind="stable")
+        for idx in order:
+            sentence = _clean_sentence(sentences[int(idx)])
+            if sentence and sentence not in merged:
+                merged.append(sentence)
+            if len(merged) >= min_merged:
+                break
     
     # Apply contradiction filtering if requested and available
     if use_nli and STATE.nli_classifier is not None and len(merged) > 1:
@@ -1171,7 +1194,11 @@ def mediate_route():
         return jsonify({"ok": False, "error": "embedding_failed"}), 500
 
     try:
-        pairs_sorted = _all_pairwise_sims(vecs)
+        eligible = set(non_empty)
+        pairs_sorted = [
+            pair for pair in _all_pairwise_sims(vecs)
+            if pair[0] in eligible and pair[1] in eligible
+        ]
         matched_pairs, leftovers = _greedy_pairing(pairs_sorted, D, ids, rejected_pairs)
     except Exception:
         return jsonify({"ok": False, "error": "pairing_failed"}), 500
